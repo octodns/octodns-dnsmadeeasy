@@ -640,3 +640,96 @@ class TestDnsMadeEasyProvider(TestCase):
         self.assertEqual(
             [value.replace('"', '')], next(iter(got.records)).values
         )
+
+    def _plan(self, provider, *records):
+        provider._client.records = Mock(return_value=[])
+        desired = Zone('unit.tests.', [])
+        for name, data in records:
+            desired.add_record(
+                Record.new(desired, name, {'ttl': 42, **data}, lenient=True)
+            )
+        return provider.plan(desired)
+
+    def test_process_desired_zone_base_checks(self):
+        strict = DnsMadeEasyProvider('test', 'api', 'secret')
+        relaxed = DnsMadeEasyProvider(
+            'test', 'api', 'secret', strict_supports=False
+        )
+
+        a = ('www', {'type': 'A', 'value': '1.2.3.4'})
+        root_ns = (
+            '',
+            {'type': 'NS', 'values': ['ns1.unit.tests.', 'ns2.unit.tests.']},
+        )
+        # needs changes from both our override and the base class
+        quoted = ('txt', {'type': 'TXT', 'value': 'has "quotes"'})
+
+        # supported records, including the root NS, are planned as-is
+        for provider in (strict, relaxed):
+            plan = self._plan(provider, root_ns, a)
+            self.assertEqual(
+                {('', 'NS'), ('www', 'A')},
+                {(c.new.name, c.new._type) for c in plan.changes},
+            )
+
+        # unsupported records are omitted
+        srv = {'priority': 0, 'weight': 0, 'port': 0, 'target': '.'}
+        for name, data, msg in (
+            (
+                'dname',
+                {'type': 'DNAME', 'value': 'unit.tests.'},
+                'DNAME records not supported for dname.unit.tests.',
+            ),
+            # rejected by our supports, rather than its type
+            (
+                '_imap._tcp',
+                {'type': 'SRV', 'value': srv},
+                'SRV records not supported for _imap._tcp.unit.tests.',
+            ),
+        ):
+            with self.assertRaises(SupportsException) as ctx:
+                self._plan(strict, root_ns, a, (name, data))
+            self.assertEqual(f'test: {msg}', str(ctx.exception))
+
+            plan = self._plan(relaxed, root_ns, a, quoted, (name, data))
+            desired = {r.name: r for r in plan.desired.records}
+            self.assertEqual({'', 'www', 'txt'}, set(desired))
+            self.assertEqual(['has quotes'], desired['txt'].values)
+
+        # dynamic records fall back to their simple values
+        dynamic = (
+            'dynamic',
+            {
+                'type': 'A',
+                'value': '1.1.1.1',
+                'dynamic': {
+                    'pools': {'one': {'values': [{'value': '2.2.2.2'}]}},
+                    'rules': [{'pool': 'one'}],
+                },
+            },
+        )
+        with self.assertRaises(SupportsException) as ctx:
+            self._plan(strict, root_ns, dynamic)
+        self.assertEqual(
+            'test: dynamic records not supported for dynamic.unit.tests.',
+            str(ctx.exception),
+        )
+        plan = self._plan(relaxed, dynamic)
+        self.assertEqual(1, len(plan.changes))
+        self.assertFalse(plan.changes[0].new.dynamic)
+        self.assertEqual(['1.1.1.1'], plan.changes[0].new.values)
+
+        # multi-value PTRs fall back to their first value
+        ptr = (
+            'ptr',
+            {'type': 'PTR', 'values': ['one.unit.tests.', 'two.unit.tests.']},
+        )
+        with self.assertRaises(SupportsException) as ctx:
+            self._plan(strict, root_ns, ptr)
+        self.assertEqual(
+            'test: multi-value PTR records not supported for ptr.unit.tests.',
+            str(ctx.exception),
+        )
+        plan = self._plan(relaxed, ptr)
+        self.assertEqual(1, len(plan.changes))
+        self.assertEqual(['one.unit.tests.'], plan.changes[0].new.values)
