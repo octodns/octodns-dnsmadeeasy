@@ -350,7 +350,7 @@ class DnsMadeEasyProvider(BaseProvider):
                 record.values = [v.replace('"', '') for v in record.values]
                 desired.add_record(record, replace=True)
 
-        return desired
+        return super()._process_desired_zone(desired)
 
     def _params_for_multiple(self, record):
         for value in record.values:
