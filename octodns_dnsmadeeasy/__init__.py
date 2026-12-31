@@ -19,6 +19,12 @@ from octodns.record import Record
 # TODO: remove __VERSION__ with the next major version release
 __version__ = __VERSION__ = '1.0.1'
 
+# Record.managed_by and the record argument to supports_warn_or_except
+# both arrived after octoDNS 1.23.0. This flag and the helpers that use
+# it can be removed once octodns>1.23.0 is this provider's minimum
+# required version.
+_HAS_MANAGED_BY = hasattr(Record, 'managed_by')
+
 
 class DnsMadeEasyClientException(ProviderException):
     pass
@@ -208,6 +214,15 @@ class DnsMadeEasyProvider(BaseProvider):
 
         self._zone_records = {}
 
+    def _manages(self, record):
+        return record.managed_by(self.id) if _HAS_MANAGED_BY else True
+
+    def _supports_warn_or_except(self, msg, fallback, record):
+        if _HAS_MANAGED_BY:
+            self.supports_warn_or_except(msg, fallback, record=record)
+        else:
+            self.supports_warn_or_except(msg, fallback)
+
     def _data_for_multiple(self, _type, records):
         return {
             'ttl': records[0]['ttl'],
@@ -324,7 +339,9 @@ class DnsMadeEasyProvider(BaseProvider):
         #      - Record value may not be a standalone dot.
         #
         # Skip the record and continue
-        if record._type == "SRV":
+        # core drops unsupported records from desired, dropping an unmanaged one
+        # would make plan delete a live copy
+        if record._type == "SRV" and self._manages(record):
             if 'value' in record.data:
                 targets = (record.data['value']['target'],)
             else:
@@ -345,10 +362,11 @@ class DnsMadeEasyProvider(BaseProvider):
             if record._type == 'TXT' and any('"' in v for v in record.values):
                 msg = 'Quotes not supported in TXT values'
                 fallback = 'removing them'
-                self.supports_warn_or_except(msg, fallback)
+                self._supports_warn_or_except(msg, fallback, record)
                 record = record.copy()
                 record.values = [v.replace('"', '') for v in record.values]
-                desired.add_record(record, replace=True)
+                # lenient since the zone already accepted the record
+                desired.add_record(record, replace=True, lenient=True)
 
         return super()._process_desired_zone(desired)
 
